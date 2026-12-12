@@ -1,0 +1,134 @@
+name: Verify Setra 1.4.0 for Uptodown
+on:
+  push:
+    branches: [codex/uptodown-setra-20261212]
+    paths: [.github/workflows/uptodown-verification.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Download and verify the exact signed release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-35' 'build-tools;36.0.0'
+          mkdir -p build
+          curl -fL --retry 3 'https://github.com/mhmmad444410aa-ai/SetraMahjong/releases/download/v1.4.0/SetraMahjong-v1.4.0-Release.apk' -o build/SetraMahjong-v1.4.0-Release.apk
+          echo '6d2d9b7bb947777ea408dc11f38e8b2eaff7af8faec91dbd8b404ddb54e18349  build/SetraMahjong-v1.4.0-Release.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs build/SetraMahjong-v1.4.0-Release.apk | tee build/certificate.txt
+          grep -Fi '40db656d090e22d9d1ca998ef1cc9df56af501f039881a392fa539efe846a94b' build/certificate.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging build/SetraMahjong-v1.4.0-Release.apk > build/badging.txt
+          grep -F "package: name='com.mhmmad.setramahjong' versionCode='7' versionName='1.4.0'" build/badging.txt
+          grep -F "com.mhmmad.setramahjong.MainActivity" build/badging.txt
+          ! grep -F application-debuggable build/badging.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions build/SetraMahjong-v1.4.0-Release.apk > build/permissions.txt
+          ! grep -F android.permission.QUERY_ALL_PACKAGES build/permissions.txt
+          cp "$ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar" build/apksigner.jar
+      - name: Prepare actual UI capture checks
+        shell: bash
+        run: |
+          cat > build/capture.py <<'PY'
+          import subprocess, pathlib, time, re, xml.etree.ElementTree as ET, json
+          out = pathlib.Path("build/screenshots")
+          out.mkdir(parents=True, exist_ok=True)
+          pkg = "com.mhmmad.setramahjong"
+          def adb(*args):
+              return subprocess.check_output(["adb", *args])
+          def ui(name):
+              subprocess.run(["adb","shell","uiautomator","dump","/sdcard/setra-ui.xml"],check=True,stdout=subprocess.DEVNULL)
+              raw = adb("exec-out","cat","/sdcard/setra-ui.xml")
+              (out/(name+".xml")).write_bytes(raw)
+              return ET.fromstring(raw)
+          def snap(name):
+              tree = ui(name)
+              (out/(name+".png")).write_bytes(adb("exec-out","screencap","-p"))
+              return tree
+          def tap_text(wanted):
+              for attempt in range(3):
+                  tree = ui("current")
+                  nodes = list(tree.iter("node"))
+                  matches = [n for n in nodes if any(wanted.lower() in n.get(a,"").lower() for a in ("text","content-desc"))]
+                  if matches:
+                      n = min(matches,key=lambda n:len(n.get("text","")+n.get("content-desc","")))
+                      nums = list(map(int,re.findall(r"\d+",n.get("bounds",""))))
+                      assert len(nums)==4, (wanted,n.attrib)
+                      x1,y1,x2,y2=nums
+                      assert x2>x1 and y2>y1
+                      adb("shell","input","tap",str((x1+x2)//2),str((y1+y2)//2))
+                      time.sleep(2)
+                      return
+                  if attempt<2:
+                      adb("shell","input","swipe","540","1550","540","700","350")
+                      time.sleep(1)
+              raise AssertionError("Missing visible control: "+wanted)
+          adb("shell","wm","size","1080x1920")
+          adb("shell","wm","density","420")
+          adb("logcat","-c")
+          adb("shell","am","start","-W","-n",pkg+"/.MainActivity")
+          time.sleep(6)
+          home=snap("01-home")
+          assert any("1.4" in n.get("text","") for n in home.iter("node")), "Missing v1.4 home identity"
+          tap_text("NEW · THREE PUZZLE WORLDS")
+          snap("02-puzzle-atelier")
+          tap_text("GARDEN ROUTES")
+          snap("03-garden-routes")
+          adb("shell","input","keyevent","4")
+          time.sleep(1)
+          tap_text("MEMORY GROVE")
+          snap("04-memory-grove")
+          adb("shell","input","keyevent","4")
+          time.sleep(1)
+          tap_text("DAILY SEED")
+          snap("05-daily-seed")
+          adb("shell","input","keyevent","4")
+          time.sleep(1)
+          adb("shell","input","keyevent","4")
+          time.sleep(1)
+          tap_text("Begin journey")
+          snap("06-classic-mahjong")
+          activities=adb("shell","dumpsys","activity","activities").decode(errors="replace")
+          assert any(pkg in line for line in activities.splitlines() if "ResumedActivity" in line or "topResumedActivity" in line), "App no longer in foreground"
+          crashes=adb("logcat","-d","-b","crash").decode(errors="replace")
+          pathlib.Path("build/crash-log.txt").write_text(crashes)
+          assert "FATAL EXCEPTION" not in crashes and "Fatal signal" not in crashes, crashes
+          pathlib.Path("build/runtime-checks.json").write_text(json.dumps({"apk_sha256":"6d2d9b7bb947777ea408dc11f38e8b2eaff7af8faec91dbd8b404ddb54e18349","physical_device":False,"device":adb("shell","getprop","ro.product.model").decode().strip(),"android":adb("shell","getprop","ro.build.version.release").decode().strip(),"package":pkg,"tests":["actual signed APK installed","original MainActivity launcher","home 1.4 identity","Puzzle Atelier navigation","Garden Routes opened","Memory Grove opened","Daily Seed opened","Classic Mahjong opened","no observed fatal crash"],"screenshots":[p.name for p in out.glob("*.png")]},indent=2))
+          print("PASS: exact signed Setra 1.4.0 runtime navigation and six genuine screenshots")
+          
+          PY
+      - name: Enable Android emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Exercise the exact release on Android 15
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            adb install --no-streaming build/SetraMahjong-v1.4.0-Release.apk
+            python3 build/capture.py
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SetraMahjong-1.4.0-Uptodown-verified
+          path: build/
+          if-no-files-found: error
+          retention-days: 30
