@@ -97,7 +97,7 @@ jobs:
           time.sleep(1)
           adb("shell","input","keyevent","4")
           time.sleep(1)
-          tap_text("Begin journey")
+          tap_text("Begin your journey")
           snap("06-classic-mahjong")
           activities=adb("shell","dumpsys","activity","activities").decode(errors="replace")
           assert any(pkg in line for line in activities.splitlines() if "ResumedActivity" in line or "topResumedActivity" in line), "App no longer in foreground"
